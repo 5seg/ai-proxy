@@ -15,12 +15,12 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use rusqlite::Connection;
-use time::{Date, Month, OffsetDateTime};
+use time::OffsetDateTime;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
-use crate::report::{Agg, Group, Prices, Table};
+use crate::report::{Agg, Group, Prices, Table, YearMonth};
 
 #[derive(Parser)]
 #[command(name = "ai-proxy", version)]
@@ -62,7 +62,7 @@ enum Command {
     Report {
         #[arg(long, default_value_t = 30)]
         days: i64,
-        /// Calendar month in YYYY-MM form. Overrides --days.
+        /// Calendar month in YYYY-MM form (UTC). Overrides --days.
         #[arg(long)]
         month: Option<String>,
         #[arg(long)]
@@ -413,52 +413,27 @@ fn prune_now(conn: &Connection, config: &Config) {
 }
 
 fn period(days: i64, month: Option<&str>) -> Result<(i64, i64, String)> {
-    let now = OffsetDateTime::now_utc();
     match month {
         Some(value) => {
-            let (year, month_number) = parse_month(value)?;
-            let start = Date::from_calendar_date(year, month_number, 1)
-                .with_context(|| format!("invalid month {value}"))?;
-            let (next_year, next_month) = match month_number {
-                Month::December => (year + 1, Month::January),
-                month => (year, month.next()),
-            };
-            let end = Date::from_calendar_date(next_year, next_month, 1)
-                .with_context(|| format!("invalid month {value}"))?;
-            Ok((
-                to_ms(start.midnight().assume_utc()),
-                to_ms(end.midnight().assume_utc()),
-                value.to_string(),
-            ))
+            let year_month = YearMonth::parse(value)?;
+            let (since, until) = year_month.bounds_ms()?;
+            Ok((since, until, year_month.label()))
         }
         None => {
             if days < 1 {
                 bail!("--days must be at least 1");
             }
-            let since = now - time::Duration::days(days);
+            let now = now_ms();
+            let since_ms = report::window_start_ms(now, days);
+            let since_date = OffsetDateTime::from_unix_timestamp(since_ms / 1000)?.date();
+            let now_date = OffsetDateTime::from_unix_timestamp(now / 1000)?.date();
             Ok((
-                now_ms() - days * 86_400_000,
+                since_ms,
                 i64::MAX,
-                format!(
-                    "last {days} day(s) · {} → {}",
-                    since.date(),
-                    now.date()
-                ),
+                format!("last {days} day(s) · {since_date} → {now_date}"),
             ))
         }
     }
-}
-
-fn parse_month(value: &str) -> Result<(i32, Month)> {
-    let (year, month) = value
-        .split_once('-')
-        .with_context(|| format!("expected YYYY-MM, got `{value}`"))?;
-    let year: i32 = year.parse().with_context(|| format!("invalid year in `{value}`"))?;
-    let month: u8 = month
-        .parse()
-        .with_context(|| format!("invalid month in `{value}`"))?;
-    let month = Month::try_from(month).with_context(|| format!("invalid month in `{value}`"))?;
-    Ok((year, month))
 }
 
 fn csv_escape(value: &str) -> String {
@@ -796,10 +771,6 @@ fn revoke_key(conn: &Connection, prefix: &str) -> Result<()> {
 
 pub(crate) fn now_ms() -> i64 {
     (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
-}
-
-fn to_ms(value: OffsetDateTime) -> i64 {
-    (value.unix_timestamp_nanos() / 1_000_000) as i64
 }
 
 fn format_ms(ms: i64) -> String {

@@ -23,12 +23,12 @@ use ratatui::{Frame, Terminal};
 use rusqlite::Connection;
 
 use crate::config::Config;
-use crate::report::{self, Agg, Group, Prices, RawRow};
+use crate::report::{self, Agg, Group, Prices, RawRow, YearMonth};
 
 /// How often the database is re-read while the UI is idle.
 const REFRESH: Duration = Duration::from_secs(2);
 
-const HINTS: &str = " q quit · tab/shift-tab switch · 1-5 jump · j/k scroll · pgup/pgdn page · g/G top/bottom · r reload";
+const HINTS: &str = " q quit · tab/shift-tab switch · 1-5 jump · [ ] month · t this month · m recent · j/k scroll · pgup/pgdn page · g/G top/bottom · r reload";
 
 const HEADERS: [&str; 6] = ["reqs", "input", "cached", "hit", "output", "cost(USD)"];
 
@@ -82,6 +82,55 @@ impl Screen {
     }
 }
 
+/// Time window shown by every TUI screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Period {
+    Month(YearMonth),
+    Recent,
+}
+
+impl Period {
+    fn initial(now: time::OffsetDateTime) -> Self {
+        Self::Month(YearMonth::current(now))
+    }
+
+    fn label(self, retention_days: i64) -> String {
+        match self {
+            Period::Month(month) => format!("month {} (UTC)", month.label()),
+            Period::Recent => format!("last {retention_days} day(s)"),
+        }
+    }
+
+    /// Moves one calendar month back or forward, never past the current month.
+    fn shift(self, delta: i32, now: time::OffsetDateTime) -> Self {
+        let current = YearMonth::current(now);
+        let base = match self {
+            Period::Month(month) => month,
+            Period::Recent => current,
+        };
+        let target = if delta < 0 {
+            base.previous()
+        } else {
+            base.next().min(current)
+        };
+        Self::Month(target)
+    }
+
+    fn toggle_recent(self, now: time::OffsetDateTime) -> Self {
+        match self {
+            Period::Month(_) => Self::Recent,
+            Period::Recent => Self::Month(YearMonth::current(now)),
+        }
+    }
+
+    fn bounds_ms(self, retention_days: i64, now_ms: i64) -> Result<(i64, i64)> {
+        match self {
+            Period::Month(month) => month.bounds_ms(),
+            Period::Recent => Ok((report::window_start_ms(now_ms, retention_days), i64::MAX)),
+        }
+    }
+}
+
 /// Aggregated rows for every screen, read from the database in one pass.
 struct Snapshot {
     totals: Agg,
@@ -93,10 +142,19 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn load(conn: &Connection, retention_days: i64) -> Result<Self> {
-        let since = crate::now_ms() - retention_days * 86_400_000;
+    fn load(conn: &Connection, period: Period, retention_days: i64) -> Result<Self> {
+        Self::load_at(conn, period, retention_days, crate::now_ms())
+    }
+
+    fn load_at(
+        conn: &Connection,
+        period: Period,
+        retention_days: i64,
+        now_ms: i64,
+    ) -> Result<Self> {
+        let (since, until) = period.bounds_ms(retention_days, now_ms)?;
         let prices = Prices::load(conn)?;
-        let rows: Vec<RawRow> = report::load_rows(conn, since, i64::MAX)?;
+        let rows: Vec<RawRow> = report::load_rows(conn, since, until)?;
         Ok(Self {
             totals: report::totals(&rows, &prices),
             days: report::aggregate(&rows, Group::Day, &prices, true),
@@ -121,6 +179,7 @@ impl Snapshot {
 struct App<'a> {
     config: &'a Config,
     screen: Screen,
+    period: Period,
     states: [TableState; 5],
     /// Rows that fit in the table body, refreshed on every draw.
     page: usize,
@@ -137,6 +196,7 @@ impl<'a> App<'a> {
         Self {
             config,
             screen: Screen::Overview,
+            period: Period::initial(time::OffsetDateTime::now_utc()),
             states: Default::default(),
             page: 10,
             snapshot: None,
@@ -186,7 +246,22 @@ impl<'a> App<'a> {
         self.screen = Screen::ALL[index as usize];
     }
 
+    fn set_period(&mut self, period: Period) {
+        if self.period == period {
+            return;
+        }
+        self.period = period;
+        self.dirty = true;
+        for state in &mut self.states {
+            state.select(None);
+        }
+    }
+
     fn handle_key(&mut self, key: KeyEvent) {
+        self.handle_key_at(key, time::OffsetDateTime::now_utc());
+    }
+
+    fn handle_key_at(&mut self, key: KeyEvent, now: time::OffsetDateTime) {
         if key.kind != KeyEventKind::Press {
             return;
         }
@@ -199,6 +274,10 @@ impl<'a> App<'a> {
         match key.code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('r') => self.dirty = true,
+            KeyCode::Char('[') => self.set_period(self.period.shift(-1, now)),
+            KeyCode::Char(']') => self.set_period(self.period.shift(1, now)),
+            KeyCode::Char('t') => self.set_period(Period::Month(YearMonth::current(now))),
+            KeyCode::Char('m') => self.set_period(self.period.toggle_recent(now)),
             KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => self.cycle(1),
             KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => self.cycle(-1),
             KeyCode::Char(digit @ '1'..='5') => {
@@ -227,7 +306,7 @@ impl<'a> App<'a> {
 /// Reloads the snapshot, keeping the previous one (and reporting the error in
 /// the footer) when the database cannot be read.
 fn reload(conn: &Connection, app: &mut App<'_>) {
-    match Snapshot::load(conn, app.config.retention_days) {
+    match Snapshot::load(conn, app.period, app.config.retention_days) {
         Ok(snapshot) => {
             app.snapshot = Some(snapshot);
             app.error = None;
@@ -342,7 +421,7 @@ fn header_line(app: &App<'_>) -> Line<'static> {
         ),
         Span::raw(" "),
         Span::styled(
-            format!("last {} day(s)", app.config.retention_days),
+            app.period.label(app.config.retention_days),
             Style::new().fg(Color::Gray),
         ),
         Span::raw("  "),
@@ -541,5 +620,329 @@ fn clock(ms: i64) -> String {
             value.second()
         ),
         Err(_) => "--:--:-- UTC".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::{Date, Month, OffsetDateTime};
+
+    fn fixed_now() -> OffsetDateTime {
+        Date::from_calendar_date(2026, Month::December, 21)
+            .unwrap()
+            .with_hms(12, 0, 0)
+            .unwrap()
+            .assume_utc()
+    }
+
+    fn test_config() -> Config {
+        Config {
+            listen: "127.0.0.1:0".to_string(),
+            db_path: std::path::PathBuf::from(":memory:"),
+            upstream_base_url: String::new(),
+            upstream_api_key: String::new(),
+            models: Vec::new(),
+            retention_days: 30,
+            capture_ttl_hours: 24,
+            capture_max_bytes: 1024,
+            max_body_bytes: 1024,
+            connect_timeout_secs: 1,
+            read_timeout_secs: 1,
+            models_ttl_secs: 60,
+            default_monthly_cap: 0,
+            trusted_proxies: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn period_starts_on_current_month_and_navigates() {
+        let now = fixed_now();
+        let current = Period::Month(YearMonth { year: 2026, month: Month::December });
+        let november = Period::Month(YearMonth { year: 2026, month: Month::November });
+        let period = Period::initial(now);
+        assert_eq!(period, current);
+        assert_eq!(period.label(30), "month 2026-12 (UTC)");
+        assert_eq!(period.shift(-1, now), november);
+        assert_eq!(november.shift(1, now), current);
+        assert_eq!(current.shift(1, now), current, "future months are not browsable");
+        assert_eq!(period.toggle_recent(now), Period::Recent);
+        assert_eq!(Period::Recent.label(30), "last 30 day(s)");
+        assert_eq!(Period::Recent.shift(-1, now), november);
+        assert_eq!(Period::Recent.toggle_recent(now), current);
+    }
+
+    #[test]
+    fn period_bounds_cover_calendar_month_or_rolling_days() {
+        let now = fixed_now();
+        let now_ms = now.unix_timestamp() * 1000;
+        let (since, until) = Period::initial(now).bounds_ms(30, now_ms).unwrap();
+        assert_eq!(since, Date::from_calendar_date(2026, Month::December, 1).unwrap().midnight().assume_utc().unix_timestamp() * 1000);
+        assert_eq!(until, Date::from_calendar_date(2027, Month::January, 1).unwrap().midnight().assume_utc().unix_timestamp() * 1000);
+
+        let (since, until) = Period::Recent.bounds_ms(30, now_ms).unwrap();
+        assert_eq!(since, report::window_start_ms(now_ms, 30));
+        assert_eq!(until, i64::MAX);
+    }
+
+    #[test]
+    fn keys_change_period_and_request_refresh() {
+        let config = test_config();
+        let now = fixed_now();
+        let mut app = App::new(&config);
+        app.period = Period::initial(now);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        app.handle_key_at(key(KeyCode::Char('[')), now);
+        assert_eq!(app.period, Period::Month(YearMonth { year: 2026, month: Month::November }));
+        assert!(app.dirty);
+
+        app.dirty = false;
+        app.handle_key_at(key(KeyCode::Char('m')), now);
+        assert_eq!(app.period, Period::Recent);
+        assert!(app.dirty);
+
+        app.dirty = false;
+        app.handle_key_at(key(KeyCode::Char('t')), now);
+        assert_eq!(app.period, Period::Month(YearMonth { year: 2026, month: Month::December }));
+        assert!(app.dirty);
+
+        app.dirty = false;
+        app.handle_key_at(key(KeyCode::Char(']')), now);
+        assert_eq!(app.period, Period::Month(YearMonth { year: 2026, month: Month::December }));
+        assert!(!app.dirty, "staying on the same month keeps the snapshot");
+    }
+
+    use rusqlite::params;
+
+    fn utc_ms(month: Month, day: u8, hour: i64) -> i64 {
+        Date::from_calendar_date(2026, month, day)
+            .unwrap()
+            .midnight()
+            .assume_utc()
+            .unix_timestamp()
+            * 1000
+            + hour * 3_600_000
+    }
+
+    fn insert_request(
+        conn: &Connection,
+        started_at: i64,
+        device_id: i64,
+        api_key_id: i64,
+        client_ip: &str,
+        model: &str,
+        input: i64,
+        output: i64,
+    ) {
+        conn.execute(
+            "INSERT INTO request
+                (started_at, device_id, api_key_id, client_ip, endpoint, model,
+                 stream, usage_source, input_tokens, cached_input_tokens,
+                 cache_write_tokens, output_tokens, reasoning_tokens)
+             VALUES (?1, ?2, ?3, ?4, '/v1/chat/completions', ?5, 0, 'upstream',
+                     ?6, 0, 0, ?7, 0)",
+            params![
+                started_at,
+                device_id,
+                api_key_id,
+                client_ip,
+                model,
+                input,
+                output
+            ],
+        )
+        .unwrap();
+    }
+
+    type DisplayRow = (
+        String,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        u64,
+        u64,
+        Vec<String>,
+    );
+
+    fn display_rows(snapshot: &Snapshot, screen: Screen) -> Vec<DisplayRow> {
+        snapshot
+            .rows_for(screen)
+            .iter()
+            .map(|agg| {
+                (
+                    agg.label.clone(),
+                    agg.requests,
+                    agg.input,
+                    agg.cached,
+                    agg.cache_write,
+                    agg.output,
+                    agg.reasoning,
+                    agg.cost.to_bits(),
+                    agg.saved.to_bits(),
+                    agg.unpriced.iter().cloned().collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn snapshot_display_rows_are_stable_within_a_day() {
+        let conn = crate::db::open(std::path::Path::new(":memory:")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO device (id, name, created_at) VALUES (1, 'idle', 0), (2, 'active', 0);
+             INSERT INTO api_key (id, device_id, key_hash, prefix, created_at)
+             VALUES (1, 1, X'01', 'idle-key', 0), (2, 2, X'02', 'active-key', 0);",
+        )
+        .unwrap();
+
+        // Rows just before the oldest displayed day must not enter the window.
+        insert_request(
+            &conn,
+            utc_ms(Month::November, 21, 10),
+            1,
+            1,
+            "192.0.2.1",
+            "idle-model",
+            100,
+            100,
+        );
+        // Two idle requests on the oldest day of the 30-day window. The idle
+        // device has no traffic after this day.
+        insert_request(
+            &conn,
+            utc_ms(Month::November, 22, 10),
+            1,
+            1,
+            "192.0.2.1",
+            "idle-model",
+            10,
+            5,
+        );
+        insert_request(
+            &conn,
+            utc_ms(Month::November, 22, 10) + 60_000,
+            1,
+            1,
+            "192.0.2.1",
+            "idle-model",
+            10,
+            5,
+        );
+        // Three models tied on unpriced cost and request count today.
+        for model in ["tie-zeta", "tie-alpha", "tie-mid"] {
+            insert_request(
+                &conn,
+                utc_ms(Month::December, 21, 9),
+                2,
+                2,
+                "192.0.2.2",
+                model,
+                10,
+                5,
+            );
+        }
+
+        let noon = utc_ms(Month::December, 21, 12);
+        let evening = noon + 6 * 3_600_000;
+        let first = Snapshot::load_at(&conn, Period::Recent, 30, noon).unwrap();
+        let second = Snapshot::load_at(&conn, Period::Recent, 30, noon).unwrap();
+        let later_same_day = Snapshot::load_at(&conn, Period::Recent, 30, evening).unwrap();
+
+        for screen in Screen::ALL {
+            assert_eq!(
+                display_rows(&first, screen),
+                display_rows(&second, screen),
+                "repeat load differed on {}",
+                screen.title()
+            );
+            assert_eq!(
+                display_rows(&first, screen),
+                display_rows(&later_same_day, screen),
+                "same-day refresh drifted on {}",
+                screen.title()
+            );
+        }
+
+        let idle = first
+            .devices
+            .iter()
+            .find(|agg| agg.label == "idle")
+            .unwrap();
+        assert_eq!(idle.requests, 2);
+        assert_eq!(idle.input, 20);
+        let idle_evening = later_same_day
+            .devices
+            .iter()
+            .find(|agg| agg.label == "idle")
+            .unwrap();
+        assert_eq!(idle_evening.requests, 2);
+        assert_eq!(idle_evening.input, 20);
+
+        let model_labels: Vec<&str> = first
+            .models
+            .iter()
+            .map(|agg| agg.label.as_str())
+            .collect();
+        assert_eq!(
+            model_labels,
+            vec!["idle-model", "tie-alpha", "tie-mid", "tie-zeta"]
+        );
+
+        // The oldest day leaves only when the UTC calendar day changes.
+        let next_day = report::day_start_ms(noon) + report::DAY_MS + 1;
+        let after_midnight = Snapshot::load_at(&conn, Period::Recent, 30, next_day).unwrap();
+        assert!(after_midnight
+            .devices
+            .iter()
+            .all(|agg| agg.label != "idle"));
+        assert_eq!(after_midnight.models.len(), 3);
+    }
+
+    #[test]
+    fn month_snapshot_covers_current_month_for_devices() {
+        let conn = crate::db::open(std::path::Path::new(":memory:")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO device (id, name, created_at) VALUES (1, 'laptop', 0), (2, 'old', 0);
+             INSERT INTO api_key (id, device_id, key_hash, prefix, created_at)
+             VALUES (1, 1, X'01', 'laptop-key', 0), (2, 2, X'02', 'old-key', 0);",
+        )
+        .unwrap();
+        // Previous month must never leak into the current-month view.
+        insert_request(
+            &conn,
+            utc_ms(Month::November, 30, 23),
+            2,
+            2,
+            "192.0.2.9",
+            "old-model",
+            1000,
+            1000,
+        );
+        insert_request(
+            &conn,
+            utc_ms(Month::December, 1, 0),
+            1,
+            1,
+            "192.0.2.1",
+            "current-model",
+            40,
+            10,
+        );
+        let now = fixed_now();
+        let now_ms = now.unix_timestamp() * 1000;
+        let snapshot =
+            Snapshot::load_at(&conn, Period::initial(now), 30, now_ms).unwrap();
+        let devices: Vec<&str> = snapshot
+            .devices
+            .iter()
+            .map(|agg| agg.label.as_str())
+            .collect();
+        assert_eq!(devices, vec!["laptop"]);
+        assert_eq!(snapshot.devices[0].requests, 1);
+        assert_eq!(snapshot.devices[0].input, 40);
     }
 }

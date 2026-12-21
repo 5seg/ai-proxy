@@ -152,10 +152,14 @@ Enter を 3 回叩けば推奨値が入る(月次 = `default_monthly_cap`、週�
 ```bash
 ai-proxy report                    # 直近30日の日次・端末・IP・モデル・キー
 ai-proxy report --days 7
-ai-proxy report --month 2026-11
+ai-proxy report --month 2026-11   # UTC の暦月
 ai-proxy report --csv > usage.csv
 ai-proxy tui                       # 端末UI。q で終了、1-5 または Tab で画面切替
 ```
+
+`tui` は起動時に今月(UTC)を表示する。`[` / `]` で前月・翌月(翌月は今月まで)、
+`t` で今月、`m` で今日を含む直近 `retention_days` 日間(UTC の 1 日 00:00 区切り)に切替。端末ごとの今月の利用量は
+`Devices`(または `2`)で見る。
 
 cache hit 率は `cached_input / input`。入力は上流が返した `prompt_tokens`(`input_tokens`)を
 そのまま保存しているので、キャッシュ分を含む。コストは差し引いて計算する。
@@ -180,6 +184,9 @@ INSERT INTO price VALUES ('deepseek/deepseek-v4.1-flash', '2026-12-01', 0.20, 0.
 
 `request` は `retention_days`(既定30日)より古い行を起動時に削除する。`daily_rollup` は残すので、
 長期の傾向は `ai-proxy db rollup --days 365` で日次集計を作っておけば prune 後も追える。
+`report --month` と `tui` は、`request` に残っている日は生データを、消えた日は `daily_rollup` を
+読み足して日ごとに重複なく集計する。ロールアップには IP とキー prefix が無いため、そこだけ
+`(rollup)` と表示される(端末・モデル別の数値はそのまま使える)。
 
 ```bash
 ai-proxy db prune            # 設定の保持期間で削除 + incremental_vacuum

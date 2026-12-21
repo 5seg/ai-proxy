@@ -74,6 +74,26 @@ fn client_ip(peer: SocketAddr, headers: &HeaderMap, trusted: &[String]) -> Strin
     normalize(peer_ip).to_string()
 }
 
+/// Translate commandcode-style vendor/model ids to OpenCode Go bare ids.
+/// Ids with a slash are rewritten; unknown ids are sent through unchanged.
+fn upstream_model(model: &str) -> Option<String> {
+    if !model.contains('/') {
+        return None;
+    }
+    let bare = model.rsplit('/').next().unwrap_or(model);
+    let lower = bare.to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "deepseek-v4.1-flash-fast" => "deepseek-v4.1-flash",
+        "deepseek-v4-flash" => "deepseek-v4.1-flash",
+        "glm-5.2-fast" => "glm-5.3-flash",
+        "hy3-paid" => "hy4",
+        "gemini-4-carbon" => "gemini-4-argon",
+        "claude-haiku-4-5-20251001" => "claude-haiku-5-5",
+        _ => lower.as_str(),
+    };
+    Some(mapped.to_string())
+}
+
 /// `::ffff:127.0.0.1` と `127.0.0.1` を同じものとして扱う。
 fn normalize(ip: IpAddr) -> IpAddr {
     match ip {
@@ -94,7 +114,7 @@ async fn relay(
     endpoint: &'static str,
     upstream_path: &str,
 ) -> Response {
-    let payload: Value = match serde_json::from_slice(&body) {
+    let mut payload: Value = match serde_json::from_slice(&body) {
         Ok(payload) => payload,
         Err(_) => return ApiError::bad_request("invalid JSON body").into_response(),
     };
@@ -217,12 +237,21 @@ async fn relay(
     }
     guard.quota = tightest;
 
+    let upstream_body = match upstream_model(model) {
+        Some(mapped) if mapped != model => {
+            tracing::info!(from = %model, to = %mapped, "rewrote model for upstream");
+            payload["model"] = Value::String(mapped);
+            Bytes::from(serde_json::to_vec(&payload).unwrap_or_else(|_| body.to_vec()))
+        }
+        _ => body.clone(),
+    };
+
     let url = format!(
         "{}{}",
         state.config.upstream_base_url.trim_end_matches('/'),
         upstream_path
     );
-    let mut upstream_request = state.client.post(url).body(body);
+    let mut upstream_request = state.client.post(url).body(upstream_body);
     if let Some(value) = headers.get(header::CONTENT_TYPE) {
         upstream_request = upstream_request.header(header::CONTENT_TYPE, value);
     }
@@ -230,6 +259,33 @@ async fn relay(
         upstream_request = upstream_request.header(header::ACCEPT, value);
     }
     upstream_request = upstream_request.bearer_auth(&state.config.upstream_api_key);
+
+    // OpenCode Go requires a stable session id on every routing request.
+    // pi behind this proxy cannot send `x-opencode-session` itself, so translate
+    // `x-session-affinity` if present; otherwise derive a stable id from key + peer.
+    // Never use `x-client-request-id`: it changes on every request.
+    let (session, session_source) = if let Some(value) = headers
+        .get("x-opencode-session")
+        .or_else(|| headers.get("x-session-affinity"))
+        .and_then(|value| value.to_str().ok())
+    {
+        (value.to_string(), "client")
+    } else {
+        (
+            format!(
+                "ai-proxy-{}",
+                blake3::hash(format!("{}:{}", client_ip, auth.api_key_id).as_bytes()).to_hex()
+            ),
+            "proxy",
+        )
+    };
+    tracing::debug!(session = %session, source = session_source, "forwarded x-opencode-session");
+    upstream_request = upstream_request.header("x-opencode-session", session);
+    if let Some(value) = headers.get(header::USER_AGENT) {
+        upstream_request = upstream_request.header(header::USER_AGENT, value);
+    } else {
+        upstream_request = upstream_request.header(header::USER_AGENT, "ai-proxy/1.0");
+    }
 
     let upstream = match upstream_request.send().await {
         Ok(response) => response,

@@ -209,7 +209,7 @@ debug_capture(request_id, api_key_id, expires_at, prompt_body, response_body)
 - モデル: モデルごとの内訳
 - キー: キー prefix ごとの内訳
 
-列は共通で `reqs / input / cached / hit / output / cost(USD)`、最終行に合計を置く。期間は `retention_days`。
+列は共通で `reqs / input / cached / hit / output / cost(USD)`、最終行に合計を置く。期間は既定で今月(UTC の暦月、`quota` の月次窓と同じ境界)。`[` / `]` で前月・翌月(今月より先へは進まない)、`t` で今月、`m` で今日を含む直近 `retention_days` 日間(UTC の 1 日 00:00 区切り)に切り替える。`report --month` と同じく、生の `request` が残る日は生データ、消えた日は `daily_rollup` を読み足し、日単位で重複させない(ロールアップに無い IP・キーは `(rollup)`)。
 
 更新は2秒間隔の取り直しで行う。キー操作は `q` 終了、`1`〜`5` または `Tab` で画面切替、`j`/`k` と `PageUp`/`PageDown` でスクロール、`r` で再読み込み。端末の復元は Drop で行い、エラーは画面内に出してパニックさせない。
 
