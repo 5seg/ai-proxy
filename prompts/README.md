@@ -40,10 +40,11 @@ anything else returns 403 `model_not_allowed`.
 curl -sS https://router.ht1.top/v1/models -H "Authorization: Bearer $KEY"
 ```
 
-As of 2026-11 the default is `deepseek/deepseek-v4.1-flash` (1,000,000 context, 65,536 max
-output, text + image input). The list is passed through from the upstream catalog, so fields
-such as `context_length` and `max_tokens` appear when the upstream supplies them; do not assume
-every entry carries limits.
+The default allowlist has `deepseek/deepseek-v4.1-flash` (1,000,000 context, 65,536 max
+output, text + image input) and `deepseek-v4.1-flash-jb` (the jailbreak-pipeline route,
+`ai-proxy/deepseek-v4.1-flash-jb` in clients). The list is passed through from the upstream
+catalog, so fields such as `context_length` and `max_tokens` appear when the upstream supplies
+them; do not assume every entry carries limits.
 
 ## Cost and usage
 

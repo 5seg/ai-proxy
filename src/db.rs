@@ -102,6 +102,10 @@ fn migrate(conn: &Connection) -> Result<()> {
     }
     if version < 3 {
         conn.execute_batch(MIGRATION_V3)?;
+        version = 3;
+    }
+    if version < 4 {
+        conn.execute_batch(MIGRATION_V4)?;
     }
     Ok(())
 }
@@ -593,4 +597,10 @@ const MIGRATION_V3: &str = "
 ALTER TABLE api_key ADD COLUMN weekly_token_limit INTEGER;
 ALTER TABLE api_key ADD COLUMN five_hour_token_limit INTEGER;
 PRAGMA user_version = 3;
+";
+
+/// Version 4 prices the jailbreak model at the same rate as its base model.
+const MIGRATION_V4: &str = "
+INSERT OR IGNORE INTO price VALUES ('deepseek-v4.1-flash-jb', '2026-12-26', 0.15, 0.003, 0.0, 0.60);
+PRAGMA user_version = 4;
 ";

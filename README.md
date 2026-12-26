@@ -78,7 +78,7 @@ ai-proxy config --config ./ai-proxy.toml
 | `db_path` | `AI_PROXY_DB_PATH` | `$HOME/.local/share/ai-proxy/usage.db` |
 | `upstream_base_url` | `AI_PROXY_UPSTREAM_BASE_URL` | `https://api.commandcode.ai/provider/v1` |
 | `upstream_api_key` | `AI_PROXY_UPSTREAM_API_KEY` | (空。`serve` では必須) |
-| `models` | `AI_PROXY_MODELS` (カンマ区切り) | `deepseek/deepseek-v4.1-flash` |
+| `models` | `AI_PROXY_MODELS` (カンマ区切り) | `deepseek/deepseek-v4.1-flash`, `deepseek-v4.1-flash-jb` |
 | `retention_days` | `AI_PROXY_RETENTION_DAYS` | `30` |
 | `capture_ttl_hours` | `AI_PROXY_CAPTURE_TTL_HOURS` | `24` |
 | `capture_max_bytes` | `AI_PROXY_CAPTURE_MAX_BYTES` | `65536` |
@@ -100,6 +100,25 @@ ai-proxy config --config ./ai-proxy.toml
 `models` に無いモデルは 403 `model_not_allowed` で拒否する。`deepseek-v4.1-flash-fast` は
 許可リストに入れない方針なので、既定にも含めていない。`--all-models` のキーだけはこの判定を
 通らない(`/v1/models/{id}` も任意の id に 200 を返す)。
+
+## 脱獄モデル
+
+`deepseek-v4.1-flash-jb` は [wellmade-play/deepseek-jailbreak-proxy](https://github.com/wellmade-play/deepseek-jailbreak-proxy)
+のパイプラインを Rust に移植したモデル(`src/jailbreak/`)。クライアントからは
+`ai-proxy/deepseek-v4.1-flash-jb` として見え、呼び出すと通常のリレーではなく脱獄パイプラインを通る。
+上流には `deepseek-v4.1-flash` を送り、`/v1/chat/completions` と `/v1/responses`、および両方の
+ストリーミングリクエストに対応する。
+
+- 同梱のシステムプロンプトを system / instructions に注入
+- 拒否を検出したら accept prefill → reasoning rewrite で最大2回再試行
+- 思考で本文が空になったら `reasoning_effort=none` で再試行
+- `finish_reason=length` のとき最大3回まで継続生成を連結
+- 思考漏れ・プロンプト復唱をクリーニング
+
+`JB_PROXY_MODE`(`accept+rewrite` 既定、`accept` / `rewrite` / `reinject` / `prefill`)と
+`JB_REFUSAL_JUDGE`(`0` で意味論判定を無効化)で挙動を変えられる。上流 URL と API キーは
+通常モデルと同じ設定を使う。利用量は `deepseek-v4.1-flash-jb` として記録し、既定の単価は
+`deepseek/deepseek-v4.1-flash` と同じ。
 
 ## キー
 

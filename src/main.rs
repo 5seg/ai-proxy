@@ -1,5 +1,6 @@
 mod config;
 mod db;
+mod jailbreak;
 mod key;
 mod proxy;
 mod quota;

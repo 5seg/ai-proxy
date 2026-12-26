@@ -119,7 +119,7 @@ async fn relay(
         Err(_) => return ApiError::bad_request("invalid JSON body").into_response(),
     };
     let model = match payload.get("model").and_then(Value::as_str) {
-        Some(model) => model,
+        Some(model) => crate::jailbreak::canonical_model(model).to_string(),
         None => return ApiError::bad_request("missing model").into_response(),
     };
     let meta = RequestMeta::from_payload(&payload);
@@ -138,7 +138,7 @@ async fn relay(
             api_key_id: auth.api_key_id,
             client_ip: &client_ip,
             endpoint,
-            model,
+            model: &model,
             stream: meta.stream,
             prompt_hash: &prompt_hash,
             message_count: meta.message_count,
@@ -168,10 +168,10 @@ async fn relay(
         guard.capture = Some(Captured::new(state.config.capture_max_bytes, &body));
     }
 
-    if !auth.allow_all_models && !auth::is_model_allowed(&state.config, model) {
+    if !auth.allow_all_models && !auth::is_model_allowed(&state.config, &model) {
         guard.status_code = Some(StatusCode::FORBIDDEN.as_u16() as i64);
         guard.finish(Some("model_denied"), None, false);
-        return ApiError::model_not_allowed(model).into_response();
+        return ApiError::model_not_allowed(&model).into_response();
     }
 
     let now = time::OffsetDateTime::now_utc();
@@ -237,7 +237,37 @@ async fn relay(
     }
     guard.quota = tightest;
 
-    let upstream_body = match upstream_model(model) {
+    // OpenCode Go requires a stable session id on every routing request.
+    // pi behind this proxy cannot send `x-opencode-session` itself, so translate
+    // `x-session-affinity` if present; otherwise derive a stable id from key + peer.
+    // Never use `x-client-request-id`: it changes on every request.
+    let (session, session_source) = if let Some(value) = headers
+        .get("x-opencode-session")
+        .or_else(|| headers.get("x-session-affinity"))
+        .and_then(|value| value.to_str().ok())
+    {
+        (value.to_string(), "client")
+    } else {
+        (
+            format!(
+                "ai-proxy-{}",
+                blake3::hash(format!("{}:{}", client_ip, auth.api_key_id).as_bytes()).to_hex()
+            ),
+            "proxy",
+        )
+    };
+    tracing::debug!(session = %session, source = session_source, "forwarded x-opencode-session");
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("ai-proxy/1.0")
+        .to_string();
+
+    if crate::jailbreak::is_jailbreak_model(&model) {
+        return relay_jailbreak(state, guard, &payload, endpoint, &session, &user_agent).await;
+    }
+
+    let upstream_body = match upstream_model(&model) {
         Some(mapped) if mapped != model => {
             tracing::info!(from = %model, to = %mapped, "rewrote model for upstream");
             payload["model"] = Value::String(mapped);
@@ -259,33 +289,8 @@ async fn relay(
         upstream_request = upstream_request.header(header::ACCEPT, value);
     }
     upstream_request = upstream_request.bearer_auth(&state.config.upstream_api_key);
-
-    // OpenCode Go requires a stable session id on every routing request.
-    // pi behind this proxy cannot send `x-opencode-session` itself, so translate
-    // `x-session-affinity` if present; otherwise derive a stable id from key + peer.
-    // Never use `x-client-request-id`: it changes on every request.
-    let (session, session_source) = if let Some(value) = headers
-        .get("x-opencode-session")
-        .or_else(|| headers.get("x-session-affinity"))
-        .and_then(|value| value.to_str().ok())
-    {
-        (value.to_string(), "client")
-    } else {
-        (
-            format!(
-                "ai-proxy-{}",
-                blake3::hash(format!("{}:{}", client_ip, auth.api_key_id).as_bytes()).to_hex()
-            ),
-            "proxy",
-        )
-    };
-    tracing::debug!(session = %session, source = session_source, "forwarded x-opencode-session");
-    upstream_request = upstream_request.header("x-opencode-session", session);
-    if let Some(value) = headers.get(header::USER_AGENT) {
-        upstream_request = upstream_request.header(header::USER_AGENT, value);
-    } else {
-        upstream_request = upstream_request.header(header::USER_AGENT, "ai-proxy/1.0");
-    }
+    upstream_request = upstream_request.header("x-opencode-session", &session);
+    upstream_request = upstream_request.header(header::USER_AGENT, &user_agent);
 
     let upstream = match upstream_request.send().await {
         Ok(response) => response,
@@ -348,6 +353,74 @@ async fn relay(
     match response.body(Body::from_stream(relay)) {
         Ok(response) => response,
         Err(_) => ApiError::internal().into_response(),
+    }
+}
+
+async fn relay_jailbreak(
+    state: AppState,
+    mut guard: RequestGuard,
+    payload: &Value,
+    endpoint: &str,
+    session: &str,
+    user_agent: &str,
+) -> Response {
+    use crate::jailbreak;
+
+    let result = if endpoint == "responses" {
+        jailbreak::handle_responses(&state, payload, session, user_agent).await
+    } else {
+        jailbreak::handle_chat(&state, payload, session, user_agent).await
+    };
+
+    match result {
+        Ok(reply) => {
+            let (bytes, content_type) = match reply.sse {
+                Some(sse) => (sse, "text/event-stream"),
+                None => match serde_json::to_vec(&reply.json) {
+                    Ok(bytes) => (bytes, "application/json"),
+                    Err(_) => return ApiError::internal().into_response(),
+                },
+            };
+            guard.mark_ttft();
+            guard.push_capture(&bytes);
+            guard.status_code = Some(StatusCode::OK.as_u16() as i64);
+            let usage = usage::extract(&reply.json);
+            guard.finish(None, usage.as_ref(), false);
+            match Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from(bytes))
+            {
+                Ok(response) => response,
+                Err(_) => ApiError::internal().into_response(),
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "jailbreak request failed");
+            let code = err
+                .upstream_status()
+                .map(|status| serde_json::json!(status))
+                .unwrap_or(Value::Null);
+            let error = serde_json::json!({
+                "error": {
+                    "message": err.message(),
+                    "type": "upstream_error",
+                    "code": code,
+                }
+            });
+            let bytes = serde_json::to_vec(&error).unwrap_or_default();
+            guard.push_capture(&bytes);
+            guard.status_code = Some(StatusCode::BAD_GATEWAY.as_u16() as i64);
+            guard.finish(Some(err.error_kind()), None, false);
+            match Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(bytes))
+            {
+                Ok(response) => response,
+                Err(_) => ApiError::internal().into_response(),
+            }
+        }
     }
 }
 

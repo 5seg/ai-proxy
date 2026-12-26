@@ -44,6 +44,25 @@ fn list_response(data: Vec<Value>) -> Json<Value> {
     Json(json!({ "object": "list", "data": data }))
 }
 
+fn push_jailbreak_entry(data: &mut Vec<Value>, catalog: &Value) {
+    let id = crate::jailbreak::MODEL_ID;
+    if data.iter().any(|entry| entry["id"].as_str() == Some(id)) {
+        return;
+    }
+    data.push(crate::jailbreak::model_entry(catalog));
+}
+
+fn augment_catalog(mut body: Value) -> Value {
+    let mut data = body
+        .get("data")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    push_jailbreak_entry(&mut data, &body);
+    body["data"] = Value::Array(data);
+    body
+}
+
 /// A restricted key sees its allowlist filtered out of the upstream catalogue. An unrestricted
 /// key sees everything the upstream advertises, because the allowlist cannot describe what that
 /// key may use. The catalogue is the only source of model entries, so an unreachable upstream is
@@ -55,9 +74,13 @@ pub async fn list(
     match catalog(&state).await {
         Ok(body) => {
             if auth.allow_all_models {
-                return Ok(Json(body));
+                return Ok(Json(augment_catalog(body)));
             }
-            Ok(list_response(restricted_entries(&state, &entries(&body))))
+            let mut data = restricted_entries(&state, &entries(&body));
+            if is_allowlisted(&state, crate::jailbreak::MODEL_ID) {
+                push_jailbreak_entry(&mut data, &body);
+            }
+            Ok(list_response(data))
         }
         Err(err) => {
             tracing::warn!(
@@ -83,11 +106,16 @@ pub async fn get(
         return Err(ApiError::model_not_found(id));
     }
     match catalog(&state).await {
-        Ok(body) => entries(&body)
-            .into_iter()
-            .find(|entry| entry["id"].as_str() == Some(id))
-            .map(Json)
-            .ok_or_else(|| ApiError::model_not_found(id)),
+        Ok(body) => {
+            if id == crate::jailbreak::MODEL_ID {
+                return Ok(Json(crate::jailbreak::model_entry(&body)));
+            }
+            entries(&body)
+                .into_iter()
+                .find(|entry| entry["id"].as_str() == Some(id))
+                .map(Json)
+                .ok_or_else(|| ApiError::model_not_found(id))
+        }
         Err(err) => {
             tracing::warn!(
                 error = %err,
