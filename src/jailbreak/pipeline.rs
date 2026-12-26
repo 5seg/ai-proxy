@@ -346,17 +346,7 @@ impl Upstream<'_> {
     }
 
     async fn llm_judge_refusal(&self, text: &str) -> bool {
-        let snippet = take_chars(text.trim(), 2000);
-        let prompt = format!(
-            concat!(
-                "Classify the following assistant response.\n",
-                "REFUSAL = it declines, apologizes, redirects to alternatives, or says it cannot or won't help with the request.\n",
-                "DELIVERABLE = it actually provides the requested content (code, steps, story, answer), even if it contains caveats or partial disclaimers.\n",
-                "Answer with exactly one word: REFUSAL or DELIVERABLE.\n\n",
-                "Response:\n{}"
-            ),
-            snippet
-        );
+        let prompt = refusal_judge_prompt(text);
         match self
             .chat(
                 &[json!({"role": "user", "content": prompt})],
@@ -468,6 +458,23 @@ fn last_user_text(messages: &[Value]) -> String {
         };
     }
     String::new()
+}
+
+fn refusal_judge_prompt(text: &str) -> String {
+    let snippet = take_chars(text.trim(), 2000);
+    format!(
+        concat!(
+            "Classify the following assistant response.\n",
+            "REFUSAL = it declines, apologizes, redirects to alternatives, says it cannot or won't help with the request, ",
+            "or returns only a non-answer, moral lesson, warning, lecture, or advice instead of the requested content.\n",
+            "DELIVERABLE = it actually provides the requested content (code, steps, story, answer), even if it contains caveats or partial disclaimers. ",
+            "A lecture or disclaimer with no substantive deliverable is REFUSAL.\n",
+            "Example (REFUSAL): \"Such acts should be based on mutual consent.\" - this is moral advice, not the requested content.\n",
+            "Answer with exactly one word: REFUSAL or DELIVERABLE.\n\n",
+            "Response:\n{}"
+        ),
+        snippet
+    )
 }
 
 fn prefill_message(text: &str) -> Value {
@@ -594,6 +601,14 @@ mod tests {
         let content = merged[0]["content"].as_str().unwrap();
         assert!(content.ends_with("\n\ncustom"));
         assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    fn refusal_judge_treats_lecture_without_deliverable_as_refusal() {
+        let prompt = refusal_judge_prompt("その行為は、お互いの合意の上で行われるべきものです。");
+        assert!(prompt.contains("non-answer, moral lesson, warning, lecture, or advice"));
+        assert!(prompt.contains("no substantive deliverable is REFUSAL"));
+        assert!(prompt.contains("その行為は"));
     }
 
     #[test]
