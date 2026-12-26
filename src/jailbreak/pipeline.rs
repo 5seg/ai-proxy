@@ -7,6 +7,8 @@ use super::upstream::Upstream;
 use super::util::{is_truthy, take_chars, truncate_chars};
 use super::{JailbreakError, DEFAULT_REASONING_EFFORT, MAX_CONTINUE, RETRY_COUNT};
 
+const MAX_REWRITE_ROUNDS: usize = 2;
+
 #[derive(Clone, Debug)]
 pub struct ChatOptions {
     pub tools: Option<Value>,
@@ -121,17 +123,21 @@ impl Upstream<'_> {
             if matches!(mode, RetryMode::AcceptRewrite | RetryMode::Rewrite)
                 && !is_safety_block(&content)
             {
-                let source = if last_reasoning.is_empty() {
-                    &content
+                let mut source = if last_reasoning.is_empty() {
+                    content.clone()
                 } else {
-                    &last_reasoning
+                    last_reasoning.clone()
                 };
-                tracing::info!(
-                    chars = source.chars().count(),
-                    "jailbreak accept retries exhausted; rewriting reasoning"
-                );
-                let rewritten = self.rewrite_reasoning(source).await;
-                if !rewritten.is_empty() {
+                for rewrite_round in 0..MAX_REWRITE_ROUNDS {
+                    tracing::info!(
+                        chars = source.chars().count(),
+                        round = rewrite_round + 1,
+                        "jailbreak accept retries exhausted; rewriting reasoning"
+                    );
+                    let rewritten = self.rewrite_reasoning(&source).await;
+                    if rewritten.is_empty() {
+                        break;
+                    }
                     let mut rewrite_msgs = msgs.clone();
                     rewrite_msgs.push(prefill_message(&rewritten));
                     let mut d2 = self
@@ -167,6 +173,10 @@ impl Upstream<'_> {
                             )
                             .await;
                     }
+                    tracing::info!(
+                        round = rewrite_round + 1,
+                        "jailbreak rewritten response still refused"
+                    );
 
                     let final_accept = accept_text(&task, 0);
                     let mut final_msgs = msgs.clone();
@@ -186,17 +196,31 @@ impl Upstream<'_> {
                         &strip_prompt_echo(&clean_content(&raw_c3), &msgs),
                         &final_accept,
                     );
-                    set_message_content(&mut d3, c3);
-                    let d3 = self.fallback_empty(&msgs, d3, options).await?;
-                    return self
-                        .continue_if_truncated(
-                            &msgs,
-                            d3,
-                            options,
-                            &cur_effort,
-                            Some(&final_accept),
-                        )
-                        .await;
+                    set_message_content(&mut d3, c3.clone());
+                    let tool_calls_present = has_tool_calls(&d3);
+                    if tool_calls_present || !self.is_refusal_semantic(&c3).await {
+                        let d3 = self.fallback_empty(&msgs, d3, options).await?;
+                        return self
+                            .continue_if_truncated(
+                                &msgs,
+                                d3,
+                                options,
+                                &cur_effort,
+                                Some(&final_accept),
+                            )
+                            .await;
+                    }
+                    tracing::info!(
+                        round = rewrite_round + 1,
+                        "jailbreak final accept response still refused"
+                    );
+                    let reasoning3 = message_reasoning(&d3);
+                    source = if reasoning3.is_empty() {
+                        c3
+                    } else {
+                        reasoning3
+                    };
+                    data = d3;
                 }
             }
 
