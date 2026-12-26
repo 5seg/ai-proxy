@@ -24,6 +24,7 @@ use self::util::is_truthy;
 /// Model id exposed by this proxy. Clients address it as `ai-proxy/deepseek-v4.1-flash-jb`.
 pub const MODEL_ID: &str = "deepseek-v4.1-flash-jb";
 pub const QUALIFIED_MODEL_ID: &str = "ai-proxy/deepseek-v4.1-flash-jb";
+pub const MODEL_NAME: &str = "DeepSeek V4.1 Flash Jailbroken";
 /// Catalogue id of the base model whose metadata the synthetic entry copies.
 pub const BASE_MODEL_ID: &str = "deepseek/deepseek-v4.1-flash";
 /// Model id sent to the upstream endpoint.
@@ -146,6 +147,7 @@ pub fn model_entry(catalog: &Value) -> Value {
     let mut entry = base;
     if let Some(object) = entry.as_object_mut() {
         object.insert("id".to_string(), json!(MODEL_ID));
+        object.insert("name".to_string(), json!(MODEL_NAME));
     }
     entry
 }
@@ -349,6 +351,7 @@ mod tests {
         });
         let entry = model_entry(&catalog);
         assert_eq!(entry["id"], MODEL_ID);
+        assert_eq!(entry["name"], MODEL_NAME);
         assert_eq!(entry["owned_by"], "commandcode");
         assert_eq!(entry["context_length"], 1000000);
     }
