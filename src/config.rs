@@ -443,9 +443,14 @@ fn default_upstream_base_url() -> String {
 }
 
 fn default_models() -> Vec<ModelConfig> {
-    vec![ModelConfig {
-        id: "deepseek/deepseek-v4.1-flash".to_string(),
-    }]
+    vec![
+        ModelConfig {
+            id: "deepseek/deepseek-v4.1-flash".to_string(),
+        },
+        ModelConfig {
+            id: "deepseek-v4.1-flash-jb".to_string(),
+        },
+    ]
 }
 
 fn default_retention_days() -> i64 {

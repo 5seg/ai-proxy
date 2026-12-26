@@ -10,6 +10,10 @@ upstream_api_key = "replace-me"
 [[models]]
 id = "deepseek/deepseek-v4.1-flash"
 
+# 脱獄パイプライン経由のモデル。クライアントからは ai-proxy/deepseek-v4.1-flash-jb として見える。
+[[models]]
+id = "deepseek-v4.1-flash-jb"
+
 # --- 以下は省略可。既定値を書いてある ---
 
 # 省略可のキーは必ず最初の [[models]] より上に置く。表の中に書くと [[models]] の要素として

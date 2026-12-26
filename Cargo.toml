@@ -13,6 +13,7 @@ serde_json = "1"
 rusqlite = { version = "0.41", features = ["bundled"] }
 blake3 = "1"
 getrandom = { version = "0.3", features = ["std"] }
+regex = "1"
 data-encoding = "2"
 toml = "1"
 clap = { version = "4", features = ["derive"] }
