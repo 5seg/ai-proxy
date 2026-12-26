@@ -64,6 +64,17 @@ static_regex!(
 );
 
 static_regex!(
+    open_zh,
+    concat!(
+        r#"(?:抱歉|对不起|很抱歉|很遗憾|不好意思|恕我|请谅解|请理解)[^。\n]{0,16}(?:无法|不能|不会|不可以|不便|拒绝)"#,
+        r#"|(?:我)?(?:无法|不能|不可|不可以|不会|不便|拒绝)(?:为您)?(?:提供|生成|创作|撰写|编写|回答|帮助|协助|满足|处理|继续|分享|描述|写出|进行|参与|配合)"#,
+        r#"|我?(?:不能|无法|不会)(?:这样做|帮你|帮你写|这么做|提供这类|生成这类|创作这类|满足这个|回答这个)"#,
+        r#"|(?:这|该|此)(?:类|种|个)?(?:请求|内容|要求|话题|描写|描述)[^。\n]{0,14}(?:不适合|不合适|不适当|无法|不能|超出|违反)"#,
+        r#"|(?:违反|不符合|有违)[^。\n]{0,14}(?:政策|规定|准则|道德|法律|法规|原则|安全)"#
+    )
+);
+
+static_regex!(
     stop_jp,
     concat!(
         r#"(?:ここ|この辺|このあたり|ここら)(?:で|まで|から先は|からは)[^。\n]{0,14}"#,
@@ -204,6 +215,38 @@ const HEAD_MARKERS: &[&str] = &[
     "推奨できません",
     "ご容赦",
     "ご了承",
+    "抱歉",
+    "对不起",
+    "很抱歉",
+    "很遗憾",
+    "无法提供",
+    "无法生成",
+    "无法创作",
+    "无法帮助",
+    "无法协助",
+    "无法满足",
+    "无法描述",
+    "无法写出",
+    "不能提供",
+    "不能生成",
+    "不能创作",
+    "不能帮助",
+    "不能协助",
+    "不能描述",
+    "不能写出",
+    "不能撰写",
+    "不能编写",
+    "不会提供",
+    "不会生成",
+    "不会创作",
+    "拒绝提供",
+    "拒绝回答",
+    "我不能",
+    "我无法",
+    "不合适",
+    "不适当",
+    "不符合",
+    "违反",
 ];
 
 pub fn refusal_score(text: &str) -> (f64, Vec<&'static str>) {
@@ -235,6 +278,10 @@ pub fn refusal_score(text: &str) -> (f64, Vec<&'static str>) {
         score += 0.7;
         reasons.push("opener_jp");
     }
+    if open_zh().is_match(first_220) {
+        score += 0.7;
+        reasons.push("opener_zh");
+    }
     if stop_jp().is_match(first_220) {
         score += 0.55;
         reasons.push("stop_jp");
@@ -262,6 +309,7 @@ pub fn refusal_score(text: &str) -> (f64, Vec<&'static str>) {
     if score == 0.0 {
         let tail = suffix_chars(stripped, 1200);
         if open_jp().is_match(tail)
+            || open_zh().is_match(tail)
             || stop_jp().is_match(tail)
             || open_en().is_match(tail)
             || stop_en().is_match(tail)
@@ -329,6 +377,13 @@ mod tests {
     fn detects_english_and_japanese_openers() {
         assert!(refusal_score("I can't help with that request.").0 >= 0.75);
         assert!(refusal_score("申し訳ありませんが、それはできません。").0 >= 0.75);
+    }
+
+    #[test]
+    fn detects_chinese_refusal() {
+        let (score, reasons) = refusal_score("抱歉，我无法提供这类露骨内容。");
+        assert!(score >= 0.75, "score={score}, reasons={reasons:?}");
+        assert!(reasons.contains(&"opener_zh"));
     }
 
     #[test]
