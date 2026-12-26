@@ -107,13 +107,32 @@ pub fn is_jailbreak_model(model: &str) -> bool {
     canonical_model(model) == MODEL_ID
 }
 
+fn is_base_model_id(id: &str) -> bool {
+    id == BASE_MODEL_ID
+        || id == UPSTREAM_MODEL
+        || id.rsplit('/').next() == Some(UPSTREAM_MODEL)
+}
+
 pub fn model_entry(catalog: &Value) -> Value {
     let base = catalog
         .get("data")
         .and_then(Value::as_array)
         .and_then(|data| {
             data.iter()
-                .find(|entry| entry.get("id").and_then(Value::as_str) == Some(BASE_MODEL_ID))
+                .find(|entry| {
+                    entry
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| id == BASE_MODEL_ID)
+                })
+                .or_else(|| {
+                    data.iter().find(|entry| {
+                        entry
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(is_base_model_id)
+                    })
+                })
         })
         .cloned()
         .unwrap_or_else(|| {
@@ -332,6 +351,23 @@ mod tests {
         assert_eq!(entry["id"], MODEL_ID);
         assert_eq!(entry["owned_by"], "commandcode");
         assert_eq!(entry["context_length"], 1000000);
+    }
+
+    #[test]
+    fn copies_metadata_when_catalog_uses_bare_upstream_id() {
+        let catalog = json!({
+            "object": "list",
+            "data": [{
+                "id": UPSTREAM_MODEL,
+                "object": "model",
+                "owned_by": "commandcode",
+                "capabilities": {"reasoning": {"effort": ["low", "high", "max"], "supported": true}}
+            }]
+        });
+        let entry = model_entry(&catalog);
+        assert_eq!(entry["id"], MODEL_ID);
+        assert_eq!(entry["owned_by"], "commandcode");
+        assert_eq!(entry["capabilities"]["reasoning"]["effort"], json!(["low", "high", "max"]));
     }
 
     #[test]
